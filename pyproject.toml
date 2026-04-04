@@ -13,5 +13,11 @@ dependencies = [
   "numpy>=1.26",
 ]
 
+[project.scripts]
+ctxmem = "ctxmem.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+ctxmem = ["*.sql"]

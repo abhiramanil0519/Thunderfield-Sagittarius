@@ -9,16 +9,19 @@ from pgvector.psycopg import register_vector
 from .config import settings
 
 
-def connect(url: str | None = None) -> psycopg.Connection:
+def connect(url: str | None = None, *, vector: bool = True) -> psycopg.Connection:
     conn = psycopg.connect(url or settings.database_url, autocommit=False)
-    register_vector(conn)
+    if vector:
+        register_vector(conn)
     return conn
 
 
-def init_schema(conn: psycopg.Connection, dim: int | None = None) -> None:
+def init_schema(conn: psycopg.Connection, dim: int | None = None, *, reset: bool = False) -> None:
     sql = resources.files("ctxmem").joinpath("schema.sql").read_text()
     sql = sql.replace("{dim}", str(dim or settings.embed_dim))
     with conn.cursor() as cur:
+        if reset:
+            cur.execute("DROP TABLE IF EXISTS function_versions, builds, chunks, snapshots CASCADE")
         cur.execute(sql)
     conn.commit()
 
