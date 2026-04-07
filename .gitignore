@@ -1,9 +1,24 @@
+# Python
 __pycache__/
 *.py[cod]
+*.egg-info/
+build/
+dist/
 .pytest_cache/
 .venv/
 venv/
-.env
+
+# Generated data and corpus
+corpus/*
+!corpus/build.sh
+functions.jsonl
+*.so
+*.o
+*.a
+
+# Logs and OS
 *.log
+*.err
+*.pid
 .vscode/
 .DS_Store
