@@ -22,7 +22,7 @@ def init_schema(conn: psycopg.Connection, dim: int | None = None, *, reset: bool
     with conn.cursor() as cur:
         if reset:
             cur.execute(
-                "DROP TABLE IF EXISTS annotations, function_versions, lineages, "
+                "DROP TABLE IF EXISTS ingest_log, annotations, function_versions, lineages, "
                 "builds, chunks, snapshots CASCADE"
             )
         cur.execute(sql)

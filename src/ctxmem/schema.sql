@@ -58,7 +58,18 @@ CREATE TABLE IF NOT EXISTS annotations (
     valid_to    BIGINT REFERENCES snapshots(id)
 );
 
+CREATE TABLE IF NOT EXISTS ingest_log (
+    snapshot        BIGINT PRIMARY KEY REFERENCES snapshots(id),
+    build_id        TEXT NOT NULL,
+    n_functions     INT NOT NULL,
+    n_new_chunks    INT NOT NULL,
+    n_reused        INT NOT NULL,
+    embed_seconds   DOUBLE PRECISION NOT NULL,
+    total_seconds   DOUBLE PRECISION NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS chunks_embedding_hnsw ON chunks USING hnsw (embedding vector_cosine_ops);
 CREATE INDEX IF NOT EXISTS fv_chunk ON function_versions (chunk_hash);
 CREATE INDEX IF NOT EXISTS fv_lineage ON function_versions (lineage);
 CREATE INDEX IF NOT EXISTS fv_validity ON function_versions (valid_from, valid_to);
+CREATE INDEX IF NOT EXISTS fv_callees_gin ON function_versions USING gin (callees);
