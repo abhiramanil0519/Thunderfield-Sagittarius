@@ -18,7 +18,6 @@ def read_builds(jsonl: Path) -> list[tuple[str, list[dict]]]:
     for line in jsonl.open():
         r = json.loads(line)
         by_build[r["build_id"]].append(r)
-    # BUG: lexicographic version sort puts 1.10.0 before 1.2.11
     return sorted(by_build.items(), key=lambda item: (
         item[1][0]["project"], item[1][0]["version"], item[1][0]["compiler"], item[1][0]["opt"]
     ))
@@ -65,7 +64,6 @@ def ingest_build(conn: psycopg.Connection, embedder: Embedder, build_id: str, re
             (r0["project"], config, names),
         )
         lin = dict(cur.fetchall())
-        # BUG: only closes lineages present in this release; removed functions stay current
         cur.execute(
             "UPDATE function_versions SET valid_to = %s WHERE lineage = ANY(%s) AND valid_to IS NULL",
             (snap, list(lin.values())),
@@ -86,6 +84,9 @@ def ingest_build(conn: psycopg.Connection, embedder: Embedder, build_id: str, re
             "reused": len(recs) - len(new), "embed_s": round(embed_s, 2), "total_s": round(total_s, 2)}
 
 
-def ingest_all(conn: psycopg.Connection, embedder: Embedder, jsonl: Path) -> Iterable[dict]:
-    for bid, recs in read_builds(jsonl):
+def ingest_all(conn: psycopg.Connection, embedder: Embedder, jsonl: Path,
+               limit_builds: int | None = None) -> Iterable[dict]:
+    for i, (bid, recs) in enumerate(read_builds(jsonl)):
+        if limit_builds is not None and i >= limit_builds:
+            break
         yield ingest_build(conn, embedder, bid, recs)

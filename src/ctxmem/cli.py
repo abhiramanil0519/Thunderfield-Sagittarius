@@ -9,6 +9,11 @@ from pathlib import Path
 from .config import settings
 
 
+def _embedder(fake: bool):
+    from .ingest.embed import FakeEmbedder, LocalEmbedder
+    return FakeEmbedder(settings.embed_dim) if fake else LocalEmbedder()
+
+
 def cmd_init_db(a) -> None:
     from .db import connect, init_schema
     with connect(vector=False) as conn:
@@ -18,11 +23,10 @@ def cmd_init_db(a) -> None:
 
 def cmd_ingest(a) -> None:
     from .db import connect
-    from .ingest.embed import LocalEmbedder
     from .ingest.loader import ingest_all
-    emb = LocalEmbedder()
+    emb = _embedder(a.fake)
     with connect() as conn:
-        for row in ingest_all(conn, emb, Path(a.jsonl)):
+        for row in ingest_all(conn, emb, Path(a.jsonl), limit_builds=a.limit):
             print(json.dumps(row), flush=True)
 
 
@@ -48,6 +52,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("init-db"); p.add_argument("--reset", action="store_true"); p.set_defaults(fn=cmd_init_db)
     p = sub.add_parser("ingest")
     p.add_argument("jsonl", nargs="?", default=str(settings.home / "functions.jsonl"))
+    p.add_argument("--fake", action="store_true", help="hashing embedder (no model download)")
+    p.add_argument("--limit", type=int, help="ingest only the first N builds of the feed")
     p.set_defaults(fn=cmd_ingest)
     p = sub.add_parser("stats"); p.set_defaults(fn=cmd_stats)
 
