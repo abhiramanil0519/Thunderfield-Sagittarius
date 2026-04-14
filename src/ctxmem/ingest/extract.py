@@ -1,4 +1,10 @@
-"""Extract per-function chunks from a built shared object using objdump."""
+"""Extract per-function chunks from a built shared object.
+
+Uses only binutils (objdump) and the standard library so it can run before any
+venv exists. Each function becomes one record with *normalized* assembly: all
+addresses and intra-function offsets are removed, so a function whose code did
+not change between two library versions normalizes to identical text.
+"""
 from __future__ import annotations
 
 import argparse
@@ -12,6 +18,7 @@ from pathlib import Path
 LABEL_RE = re.compile(r"^([0-9a-f]+) <([^>]+)>:$")
 INSN_RE = re.compile(r"^\s*([0-9a-f]+):\s+(.*)$")
 BRANCH_RE = re.compile(r"^(\w+)\s+[0-9a-f]+ <([^>+]+)(\+0x[0-9a-f]+)?>$")
+COMMENT_RE = re.compile(r"\s*#\s*[0-9a-f]+ <([^>+]+)(\+0x[0-9a-f]+)?>\s*$")
 HEXADDR_RE = re.compile(r"\b0x[0-9a-f]{4,}\b")
 IMM_RE = re.compile(r"\b0x([0-9a-f]+)\b")
 
@@ -19,6 +26,7 @@ SKIP_MNEMONICS = {"nop", "int3", "endbr64", "xchg ax,ax"}
 
 
 def normalize_insn(text: str, func: str) -> tuple[str, str | None, list[int]]:
+    """Return (normalized instruction, callee or None, interesting constants)."""
     text = text.split("\t")[-1].strip()
     callee = None
     consts: list[int] = []
@@ -26,12 +34,20 @@ def normalize_insn(text: str, func: str) -> tuple[str, str | None, list[int]]:
     m = BRANCH_RE.match(text)
     if m:
         mnem, target, _off = m.groups()
+        target = target.replace("@plt", "")
+        if target == func:
+            return f"{mnem} L", None, []
         if mnem.startswith("call"):
             callee = target
         return f"{mnem} {target}", callee, []
 
-    # BUG: extracts rip-relative offsets and stack offsets as constants
-    for v in IMM_RE.findall(text):
+    sym = None
+    cm = COMMENT_RE.search(text)
+    if cm:
+        sym = cm.group(1)
+        text = text[: cm.start()]
+    text = re.sub(r"\[rip\+0x[0-9a-f]+\]", f"[rip+{sym or 'DATA'}]", text)
+    for v in IMM_RE.findall(re.sub(r"\[[^\]]*\]", "", text)):
         n = int(v, 16)
         if 0xFF < n < 0xFFFFFFFF:
             consts.append(n)
@@ -52,13 +68,14 @@ def extract(so_path: Path, meta: dict) -> list[dict]:
         if lm:
             if cur:
                 records.append(cur)
-            cur = {"name": lm.group(2), "addr": int(lm.group(1), 16), "insns": [], "callees": [], "consts": []}
+            name = lm.group(2)
+            cur = {"name": name, "addr": int(lm.group(1), 16), "insns": [], "callees": [], "consts": []}
             continue
         im = INSN_RE.match(line)
         if cur is None or not im:
             continue
         insn, callee, consts = normalize_insn(im.group(2), cur["name"])
-        if not insn or insn in SKIP_MNEMONICS:
+        if not insn or insn in SKIP_MNEMONICS or insn.startswith("nop"):
             continue
         cur["insns"].append(insn)
         if callee and callee not in cur["callees"]:
@@ -69,6 +86,9 @@ def extract(so_path: Path, meta: dict) -> list[dict]:
 
     result = []
     for r in records:
+        if r["name"].startswith(("_init", "_fini", "deregister_tm_clones", "register_tm_clones",
+                                 "__do_global_dtors_aux", "frame_dummy")) or len(r["insns"]) < 3:
+            continue
         text = "\n".join(r["insns"])
         result.append({
             **meta,
