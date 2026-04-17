@@ -1,11 +1,11 @@
-"""Incremental, snapshot-versioned ingest."""
+"""Incremental, snapshot-versioned ingest (problem P4: stale index on changing data)."""
 from __future__ import annotations
 
 import json
 import time
 from collections import defaultdict
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
 import psycopg
 
@@ -13,14 +13,32 @@ from ..db import new_snapshot
 from .embed import Embedder
 
 
+def _vkey(v: str) -> tuple:
+    return tuple(int(x) if x.isdigit() else x for x in v.replace("-", ".").split("."))
+
+
 def read_builds(jsonl: Path) -> list[tuple[str, list[dict]]]:
+    """Group records by build, ordered by (project, release, compiler, opt)."""
     by_build: dict[str, list[dict]] = defaultdict(list)
     for line in jsonl.open():
         r = json.loads(line)
         by_build[r["build_id"]].append(r)
-    return sorted(by_build.items(), key=lambda item: (
-        item[1][0]["project"], item[1][0]["version"], item[1][0]["compiler"], item[1][0]["opt"]
-    ))
+    def order(item):
+        r0 = item[1][0]
+        return (r0["project"], _vkey(r0["version"]), r0["compiler"], r0["opt"])
+    return sorted(by_build.items(), key=order)
+
+
+def interleave_by_release(builds: list[tuple[str, list[dict]]]) -> Iterator[tuple[str, list[dict]]]:
+    """Round-robin across projects so the feed mixes libraries like real-world updates do."""
+    per_proj: dict[str, list] = defaultdict(list)
+    for b in builds:
+        per_proj[b[1][0]["project"]].append(b)
+    queues = [list(v) for _, v in sorted(per_proj.items())]
+    while any(queues):
+        for q in queues:
+            if q:
+                yield q.pop(0)
 
 
 def ingest_build(conn: psycopg.Connection, embedder: Embedder, build_id: str, recs: list[dict]) -> dict:
@@ -65,12 +83,15 @@ def ingest_build(conn: psycopg.Connection, embedder: Embedder, build_id: str, re
         )
         lin = dict(cur.fetchall())
         cur.execute(
-            "UPDATE function_versions SET valid_to = %s WHERE lineage = ANY(%s) AND valid_to IS NULL",
-            (snap, list(lin.values())),
+            """UPDATE function_versions fv SET valid_to = %s
+               FROM lineages l
+               WHERE fv.lineage = l.id AND fv.valid_to IS NULL
+                 AND l.project = %s AND l.config = %s""",
+            (snap, r0["project"], config),
         )
         cur.executemany(
             "INSERT INTO function_versions (build_ref, lineage, name, addr, chunk_hash, callees, consts, valid_from) "
-            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
             [(build_ref, lin[r["name"]], r["name"], r["addr"], r["chunk_hash"], r["callees"], r["consts"], snap)
              for r in recs],
         )
@@ -86,7 +107,8 @@ def ingest_build(conn: psycopg.Connection, embedder: Embedder, build_id: str, re
 
 def ingest_all(conn: psycopg.Connection, embedder: Embedder, jsonl: Path,
                limit_builds: int | None = None) -> Iterable[dict]:
-    for i, (bid, recs) in enumerate(read_builds(jsonl)):
+    builds = list(interleave_by_release(read_builds(jsonl)))
+    for i, (bid, recs) in enumerate(builds):
         if limit_builds is not None and i >= limit_builds:
             break
         yield ingest_build(conn, embedder, bid, recs)
