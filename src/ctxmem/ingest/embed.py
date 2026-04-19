@@ -29,7 +29,8 @@ class LocalEmbedder:
         # Assembly tokenizes into many short tokens, so chunks hit the 512-token limit and
         # CPU embedding is compute-bound. The token cap is the real cost lever.
         self._model.max_seq_length = settings.embed_max_tokens
-        self.dim = self._model.get_sentence_embedding_dimension()
+        get_dim = getattr(self._model, "get_embedding_dimension", None) or self._model.get_sentence_embedding_dimension
+        self.dim = get_dim()
 
     def embed(self, texts: Sequence[str]) -> np.ndarray:
         clipped = [t[: self.max_chars] for t in texts]
