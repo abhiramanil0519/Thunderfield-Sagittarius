@@ -19,23 +19,31 @@ class Embedder(Protocol):
 class LocalEmbedder:
     """sentence-transformers on CPU."""
 
-    def __init__(self, model: str | None = None, batch: int | None = None):
-        from sentence_transformers import SentenceTransformer
+    def __init__(self, model: str | None = None, batch: int | None = None, max_chars: int | None = None):
+        from sentence_transformers import SentenceTransformer  # heavy import, keep lazy
 
         self.name = model or settings.embed_model
         self.batch = batch or settings.embed_batch
+        self.max_chars = max_chars or settings.embed_max_chars
         self._model = SentenceTransformer(self.name, device="cpu")
+        # Assembly tokenizes into many short tokens, so chunks hit the 512-token limit and
+        # CPU embedding is compute-bound. The token cap is the real cost lever.
+        self._model.max_seq_length = settings.embed_max_tokens
         self.dim = self._model.get_sentence_embedding_dimension()
 
     def embed(self, texts: Sequence[str]) -> np.ndarray:
+        clipped = [t[: self.max_chars] for t in texts]
         return self._model.encode(
-            list(texts), batch_size=self.batch, normalize_embeddings=True,
+            clipped, batch_size=self.batch, normalize_embeddings=True,
             convert_to_numpy=True, show_progress_bar=False,
         ).astype(np.float32)
 
 
 class FakeEmbedder:
-    """Deterministic bag-of-tokens hashing embedder for tests (no model download)."""
+    """Deterministic bag-of-tokens hashing embedder for tests (no model download).
+
+    Similar texts get similar vectors, so retrieval tests are meaningful.
+    """
 
     def __init__(self, dim: int = 384):
         self.name = f"fake-{dim}"
