@@ -30,12 +30,18 @@ class Family:
     versions: list[str] = field(default_factory=list)
     configs: list[str] = field(default_factory=list)
     n_rows: int = 0
-    n_variants: int = 0
-    chunk_hash: str = ""
+    n_variants: int = 0          # distinct code bodies in the family
+    chunk_hash: str = ""         # full hash of the representative
+
+
+def _vkey(v: str) -> tuple:
+    return tuple(int(x) if x.isdigit() else x for x in v.split("."))
 
 
 def candidates(conn: psycopg.Connection, qvec, *, snap: int | None, pool: int = 200,
-               include_history: bool = False, with_text: bool = False) -> list[Row]:
+               include_history: bool = False, exclude_build: str | None = None,
+               with_text: bool = False) -> list[Row]:
+    """ANN over content-addressed chunks, then expand to function rows visible at `snap`."""
     if include_history:
         vis = "TRUE"
     elif snap is None:
@@ -43,7 +49,7 @@ def candidates(conn: psycopg.Connection, qvec, *, snap: int | None, pool: int = 
     else:
         vis = visible("fv", "%(snap)s")
     with conn.cursor() as cur:
-        # BUG: hnsw.ef_search stays at default 40 even when pool > 40
+        cur.execute("SET LOCAL hnsw.ef_search = %s" % max(40, pool))
         cur.execute(
             f"""
             WITH ann AS (
@@ -55,10 +61,12 @@ def candidates(conn: psycopg.Connection, qvec, *, snap: int | None, pool: int = 
             FROM ann
             JOIN function_versions fv ON fv.chunk_hash = ann.hash
             JOIN builds b ON b.id = fv.build_ref
-            WHERE {vis}
+            WHERE ({vis}) AND fv.valid_from <= %(snap_or_max)s
+              AND (%(excl)s::text IS NULL OR b.build_id <> %(excl)s)
             ORDER BY ann.dist, b.project, b.version, fv.name
             """,
-            {"q": qvec, "pool": pool, "snap": snap},
+            {"q": qvec, "pool": pool, "snap": snap, "snap_or_max": snap if snap is not None else 2**62,
+             "excl": exclude_build},
         )
         return [Row(*r) for r in cur.fetchall()]
 
@@ -86,8 +94,7 @@ def dedup_topk(rows: list[Row], k: int) -> list[Family]:
         if r.config not in f.configs:
             f.configs.append(r.config)
     for key, f in fams.items():
-        # BUG: lexicographic sort on versions
-        f.versions.sort()
+        f.versions.sort(key=_vkey)
         f.configs.sort()
         f.n_variants = len(variants[key])
     return list(fams.values())
