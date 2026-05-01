@@ -1,0 +1,170 @@
+"""Handle-based paging of retrieval results into an agent's context (problem P1)."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import psycopg
+
+from ..retrieve.search import Family, candidates, dedup_topk
+
+LEVELS = ("listing", "summary", "code", "full")
+
+
+def est_tokens(text: str) -> int:
+    return max(1, len(text) // 4)
+
+
+@dataclass
+class Page:
+    handle: str
+    chash: str
+    project: str
+    name: str
+    level: str
+    tokens: int
+    last_touch: int
+    touches: int = 1
+    pinned: bool = False
+    released: bool = False
+
+
+@dataclass
+class Pager:
+    conn: psycopg.Connection
+    embedder: object
+    snapshot: int | None = None
+    idle_calls: int = 4
+    pages: dict[str, Page] = field(default_factory=dict)
+    clock: int = 0
+    stats: dict[str, int] = field(default_factory=lambda: {"calls": 0, "tokens_out": 0})
+
+    def _tick(self) -> None:
+        self.clock += 1
+        self.stats["calls"] += 1
+        if self.snapshot is None:
+            self.snapshot = self.latest_snapshot()
+
+    def _emit(self, text: str) -> str:
+        self.stats["tokens_out"] += est_tokens(text)
+        return text
+
+    def latest_snapshot(self) -> int:
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT coalesce(max(id), 0) FROM snapshots")
+            return cur.fetchone()[0]
+
+    def _resolve(self, handle: str) -> str:
+        prefix = handle.removeprefix("c:")
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT hash FROM chunks WHERE hash LIKE %s LIMIT 2", (prefix + "%",))
+            rows = cur.fetchall()
+        if len(rows) != 1:
+            raise ValueError(f"unknown or ambiguous handle {handle!r}")
+        return rows[0][0]
+
+    def _touch(self, handle: str, chash: str, project: str, name: str, level: str, text: str) -> None:
+        p = self.pages.get(handle)
+        if p is None:
+            self.pages[handle] = Page(handle, chash, project, name, level, est_tokens(text), self.clock)
+            return
+        if LEVELS.index(level) >= LEVELS.index(p.level):
+            p.level, p.tokens = level, est_tokens(text)
+        p.last_touch, p.touches, p.released = self.clock, p.touches + 1, False
+
+    def search(self, query: str, k: int = 8, scope: str = "current") -> str:
+        self._tick()
+        qvec = self.embedder.embed([query])[0]
+        hist = scope == "history"
+        rows = candidates(self.conn, qvec, snap=self.snapshot, include_history=hist, pool=max(100, 20 * k))
+        fams = dedup_topk(rows, k)
+        lines = [f"# search · snapshot {self.snapshot} · scope={scope} · {len(fams)} families"]
+        for f in fams:
+            lines.append(_listing(f))
+            self._touch(f.handle, f.chunk_hash, f.project, f.name, "listing", lines[-1])
+        if not fams:
+            lines.append("(no results)")
+        lines.append("# expand(handle, level=summary|code|full) to page in detail")
+        return self._emit("\n".join(lines))
+
+    def expand(self, handle: str, level: str = "summary", max_lines: int = 40, pin: bool = False) -> str:
+        self._tick()
+        if level not in LEVELS[1:]:
+            raise ValueError(f"level must be one of {LEVELS[1:]}")
+        h = self._resolve(handle)
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT text, n_insns FROM chunks WHERE hash = %s", (h,))
+            text, n_insns = cur.fetchone()
+            cur.execute(
+                """SELECT b.project, fv.name, b.version, b.compiler || '-' || b.opt, fv.callees, fv.consts
+                   FROM function_versions fv JOIN builds b ON b.id = fv.build_ref
+                   WHERE fv.chunk_hash = %s AND fv.valid_from <= %s
+                   ORDER BY b.project, fv.name, b.version, 4""",
+                (h, self.snapshot),
+            )
+            occ = cur.fetchall()
+        project, name = occ[0][0], occ[0][1]
+        hd = f"c:{h[:12]}"
+        out = [f"# {hd} · {project}:{name} · {n_insns} insns · snapshot {self.snapshot}"]
+        if level == "summary":
+            out += self._summary(project, name, h, occ)
+        else:
+            body = text.split("\n")
+            cap = len(body) if level == "full" else max_lines
+            out += body[:cap]
+            if len(body) > cap:
+                out.append(f"... {len(body) - cap} more lines (level=full)")
+        rendered = "\n".join(out)
+        self._touch(hd, h, project, name, level, rendered)
+        if pin:
+            self.pages[hd].pinned = True
+        return self._emit(rendered)
+
+    def _summary(self, project: str, name: str, h: str, occ) -> list[str]:
+        callees = sorted({c for row in occ for c in row[4]})
+        consts = sorted({c for row in occ for c in row[5]})
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """SELECT fv.chunk_hash, b.version, b.compiler || '-' || b.opt
+                   FROM function_versions fv JOIN builds b ON b.id = fv.build_ref
+                   WHERE b.project = %(p)s AND fv.name = %(n)s AND fv.valid_from <= %(snap)s
+                   ORDER BY b.version, 3""",
+                {"p": project, "n": name, "snap": self.snapshot},
+            )
+            fam = cur.fetchall()
+        by_hash: dict[str, list[str]] = {}
+        for ch, ver, cfg in fam:
+            by_hash.setdefault(ch, []).append(f"{ver}/{cfg}")
+        lines = [f"variants: {len(by_hash)} code bodies across {len(fam)} builds"]
+        for ch, builds in by_hash.items():
+            mark = " <- this" if ch == h else ""
+            lines.append(f"  c:{ch[:12]}  {', '.join(builds[:6])}{mark}")
+        lines.append("callees: " + (", ".join(callees) if callees else "-"))
+        lines.append("consts: " + (", ".join(hex(c) for c in consts) if consts else "-"))
+        return lines
+
+    def working_set(self, release: list[str] | None = None) -> str:
+        self._tick()
+        for hd in release or []:
+            if hd in self.pages:
+                self.pages[hd].released, self.pages[hd].pinned = True, False
+        total = sum(p.tokens for p in self.pages.values())
+        lines = [f"# working set · {len(self.pages)} pages · ~{total} tokens · snapshot {self.snapshot}"]
+        evict = []
+        for p in self.pages.values():
+            idle = self.clock - p.last_touch
+            state = "pinned" if p.pinned else ("evictable" if p.released or idle >= self.idle_calls else "hot")
+            if state == "evictable":
+                evict.append(p.handle)
+            lines.append(f"  {p.handle} {p.project}:{p.name} level={p.level} ~{p.tokens}t idle={idle} {state}")
+        lines.append("evictable: " + (" ".join(evict) if evict else "-"))
+        return self._emit("\n".join(lines))
+
+    def evictable(self) -> list[str]:
+        return sorted(p.handle for p in self.pages.values()
+                      if not p.pinned and (p.released or self.clock - p.last_touch >= self.idle_calls))
+
+
+def _listing(f: Family) -> str:
+    vr = f.versions[0] if len(f.versions) == 1 else f"{f.versions[0]}..{f.versions[-1]}"
+    return (f"{f.handle}  {f.project}:{f.name}  s={f.score:.3f}  v{vr} ({len(f.versions)}v x {len(f.configs)}cfg)"
+            f"  {f.n_variants} variant{'s' if f.n_variants != 1 else ''}  {f.n_insns} insns")
