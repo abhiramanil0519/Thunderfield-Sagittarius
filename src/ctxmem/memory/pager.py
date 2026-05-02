@@ -1,6 +1,10 @@
-"""Handle-based paging of retrieval results into an agent's context (problem P1)."""
+"""Handle-based paging of retrieval results into an agent's context (problem P1).
+
+All output is deterministic: same state -> byte-identical text (prompt-cache friendly, P2).
+"""
 from __future__ import annotations
 
+import difflib
 from dataclasses import dataclass, field
 
 import psycopg
@@ -8,6 +12,7 @@ import psycopg
 from ..retrieve.search import Family, candidates, dedup_topk
 
 LEVELS = ("listing", "summary", "code", "full")
+FULL_CAP_LINES = 400
 
 
 def est_tokens(text: str) -> int:
@@ -102,6 +107,8 @@ class Pager:
                 (h, self.snapshot),
             )
             occ = cur.fetchall()
+        if not occ:
+            raise ValueError(f"{handle} is not visible at snapshot {self.snapshot}")
         project, name = occ[0][0], occ[0][1]
         hd = f"c:{h[:12]}"
         out = [f"# {hd} · {project}:{name} · {n_insns} insns · snapshot {self.snapshot}"]
@@ -110,6 +117,7 @@ class Pager:
         else:
             body = text.split("\n")
             cap = len(body) if level == "full" else max_lines
+            cap = min(cap, FULL_CAP_LINES)
             out += body[:cap]
             if len(body) > cap:
                 out.append(f"... {len(body) - cap} more lines (level=full)")
@@ -135,12 +143,30 @@ class Pager:
         for ch, ver, cfg in fam:
             by_hash.setdefault(ch, []).append(f"{ver}/{cfg}")
         lines = [f"variants: {len(by_hash)} code bodies across {len(fam)} builds"]
-        for ch, builds in by_hash.items():
+        for ch in sorted(by_hash, key=lambda c: (by_hash[c][0], c)):
             mark = " <- this" if ch == h else ""
-            lines.append(f"  c:{ch[:12]}  {', '.join(builds[:6])}{mark}")
+            builds = by_hash[ch]
+            shown = ", ".join(builds[:6]) + (f", +{len(builds) - 6}" if len(builds) > 6 else "")
+            lines.append(f"  c:{ch[:12]}  {shown}{mark}")
         lines.append("callees: " + (", ".join(callees) if callees else "-"))
         lines.append("consts: " + (", ".join(hex(c) for c in consts) if consts else "-"))
         return lines
+
+    def diff(self, handle_a: str, handle_b: str, max_lines: int = 60) -> str:
+        """Unified diff between two variants: answers 'what changed' without paging in both."""
+        self._tick()
+        ha, hb = self._resolve(handle_a), self._resolve(handle_b)
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT hash, text FROM chunks WHERE hash = ANY(%s)", ([ha, hb],))
+            texts = dict(cur.fetchall())
+        d = list(difflib.unified_diff(texts[ha].split("\n"), texts[hb].split("\n"),
+                                      f"c:{ha[:12]}", f"c:{hb[:12]}", n=1, lineterm=""))
+        if not d:
+            return self._emit(f"# diff c:{ha[:12]} c:{hb[:12]}: identical")
+        body = d[:max_lines]
+        if len(d) > max_lines:
+            body.append(f"... {len(d) - max_lines} more diff lines")
+        return self._emit("\n".join([f"# diff ({sum(l.startswith(('+', '-')) for l in d[2:])} changed lines)"] + body))
 
     def working_set(self, release: list[str] | None = None) -> str:
         self._tick()
@@ -150,7 +176,7 @@ class Pager:
         total = sum(p.tokens for p in self.pages.values())
         lines = [f"# working set · {len(self.pages)} pages · ~{total} tokens · snapshot {self.snapshot}"]
         evict = []
-        for p in self.pages.values():
+        for p in sorted(self.pages.values(), key=lambda p: (-p.last_touch, p.handle)):
             idle = self.clock - p.last_touch
             state = "pinned" if p.pinned else ("evictable" if p.released or idle >= self.idle_calls else "hot")
             if state == "evictable":
