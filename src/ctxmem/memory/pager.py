@@ -198,12 +198,13 @@ class Pager:
         latest = self.latest_snapshot()
         if latest <= (self.snapshot or 0):
             return set()
-        # BUG: joins by name instead of lineage, causing false STALE across compiler configs
+        # Stale = a lineage (project, config, name) this page belongs to received a row after the
+        # pin whose code differs. Per-lineage, so a different *config* is never a false alarm.
         with self.conn.cursor() as cur:
             cur.execute(
                 """SELECT DISTINCT old.chunk_hash
                    FROM function_versions old
-                   JOIN function_versions new ON new.name = old.name
+                   JOIN function_versions new ON new.lineage = old.lineage
                    WHERE old.chunk_hash = ANY(%s) AND old.valid_from <= %s
                      AND new.valid_from > %s AND new.chunk_hash <> old.chunk_hash""",
                 ([p.chash for p in self.pages.values()], self.snapshot, self.snapshot),

@@ -46,3 +46,19 @@ def test_idle_pages_become_evictable_pinned_do_not(conn):
     p.working_set(); p.working_set()
     ev = p.evictable()
     assert h1 in ev and h0 not in ev
+
+
+def test_pinned_session_detects_stale_pages_after_new_release(conn):
+    emb = FakeEmbedder()
+    build(conn, emb, "1.0", "gcc-O0", CRC_V1)
+    build(conn, emb, "1.0", "clang-O2", CRC_V1 + "\nnop")
+    p = Pager(conn, emb)
+    h = p.search(CRC_V1, k=2).split("\n")[1].split()[0]
+    p.expand(h, "code")
+    build(conn, emb, "1.1", "clang-O2", CRC_V1 + "\nnop")   # other config, same code: not stale
+    assert "STALE" not in p.working_set()
+    build(conn, emb, "1.1", "gcc-O0", CRC_V2)               # this lineage changed: stale
+    ws = p.working_set()
+    assert "STALE" in ws and h in ws.split("stale")[-1]
+    assert "repinned" in p.changes_since(repin=True)
+    assert "STALE" not in p.working_set()
