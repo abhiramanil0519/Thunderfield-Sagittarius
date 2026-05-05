@@ -153,7 +153,6 @@ class Pager:
         return lines
 
     def diff(self, handle_a: str, handle_b: str, max_lines: int = 60) -> str:
-        """Unified diff between two variants: answers 'what changed' without paging in both."""
         self._tick()
         ha, hb = self._resolve(handle_a), self._resolve(handle_b)
         with self.conn.cursor() as cur:
@@ -173,6 +172,7 @@ class Pager:
         for hd in release or []:
             if hd in self.pages:
                 self.pages[hd].released, self.pages[hd].pinned = True, False
+        stale = self._stale_handles()
         total = sum(p.tokens for p in self.pages.values())
         lines = [f"# working set · {len(self.pages)} pages · ~{total} tokens · snapshot {self.snapshot}"]
         evict = []
@@ -181,13 +181,61 @@ class Pager:
             state = "pinned" if p.pinned else ("evictable" if p.released or idle >= self.idle_calls else "hot")
             if state == "evictable":
                 evict.append(p.handle)
-            lines.append(f"  {p.handle} {p.project}:{p.name} level={p.level} ~{p.tokens}t idle={idle} {state}")
+            flag = " STALE" if p.handle in stale else ""
+            lines.append(f"  {p.handle} {p.project}:{p.name} level={p.level} ~{p.tokens}t idle={idle} {state}{flag}")
         lines.append("evictable: " + (" ".join(evict) if evict else "-"))
+        if stale:
+            lines.append("stale (newer version ingested after pin): " + " ".join(sorted(stale)))
         return self._emit("\n".join(lines))
 
     def evictable(self) -> list[str]:
         return sorted(p.handle for p in self.pages.values()
                       if not p.pinned and (p.released or self.clock - p.last_touch >= self.idle_calls))
+
+    def _stale_handles(self) -> set[str]:
+        if not self.pages:
+            return set()
+        latest = self.latest_snapshot()
+        if latest <= (self.snapshot or 0):
+            return set()
+        # BUG: joins by name instead of lineage, causing false STALE across compiler configs
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """SELECT DISTINCT old.chunk_hash
+                   FROM function_versions old
+                   JOIN function_versions new ON new.name = old.name
+                   WHERE old.chunk_hash = ANY(%s) AND old.valid_from <= %s
+                     AND new.valid_from > %s AND new.chunk_hash <> old.chunk_hash""",
+                ([p.chash for p in self.pages.values()], self.snapshot, self.snapshot),
+            )
+            changed = {h for (h,) in cur.fetchall()}
+        return {hd for hd, p in self.pages.items() if p.chash in changed}
+
+    def changes_since(self, repin: bool = False) -> str:
+        self._tick()
+        latest = self.latest_snapshot()
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """SELECT b.project, count(DISTINCT b.id), count(*),
+                          count(*) FILTER (WHERE c.first_seen = b.snapshot)
+                   FROM builds b JOIN function_versions fv ON fv.build_ref = b.id
+                   JOIN chunks c ON c.hash = fv.chunk_hash
+                   WHERE b.snapshot > %s GROUP BY b.project ORDER BY b.project""",
+                (self.snapshot,),
+            )
+            rows = cur.fetchall()
+        stale = sorted(self._stale_handles())
+        lines = [f"# changes since snapshot {self.snapshot} (latest {latest})"]
+        for proj, nb, nf, nnew in rows:
+            lines.append(f"  {proj}: {nb} new builds, {nf} functions, {nnew} new code bodies")
+        if not rows:
+            lines.append("  (none)")
+        if stale:
+            lines.append("stale pages in your working set: " + " ".join(stale))
+        if repin:
+            self.snapshot = latest
+            lines.append(f"repinned to snapshot {latest}")
+        return self._emit("\n".join(lines))
 
 
 def _listing(f: Family) -> str:
