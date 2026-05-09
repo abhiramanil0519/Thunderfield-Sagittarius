@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 import psycopg
 
-from ..retrieve.search import Family, candidates, dedup_topk
+from ..retrieve.search import Family, candidates, dedup_topk, keyword_rows, rrf
 
 LEVELS = ("listing", "summary", "code", "full")
 FULL_CAP_LINES = 400
@@ -80,7 +80,9 @@ class Pager:
         self._tick()
         qvec = self.embedder.embed([query])[0]
         hist = scope == "history"
-        rows = candidates(self.conn, qvec, snap=self.snapshot, include_history=hist, pool=max(100, 20 * k))
+        dense = candidates(self.conn, qvec, snap=self.snapshot, include_history=hist, pool=max(100, 20 * k))
+        lexical = keyword_rows(self.conn, query, snap=self.snapshot, pool=100)
+        rows = rrf(dense, lexical) if lexical else dense
         fams = dedup_topk(rows, k)
         lines = [f"# search · snapshot {self.snapshot} · scope={scope} · {len(fams)} families"]
         for f in fams:
@@ -198,8 +200,6 @@ class Pager:
         latest = self.latest_snapshot()
         if latest <= (self.snapshot or 0):
             return set()
-        # Stale = a lineage (project, config, name) this page belongs to received a row after the
-        # pin whose code differs. Per-lineage, so a different *config* is never a false alarm.
         with self.conn.cursor() as cur:
             cur.execute(
                 """SELECT DISTINCT old.chunk_hash

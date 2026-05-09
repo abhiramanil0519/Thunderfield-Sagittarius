@@ -30,8 +30,8 @@ class Family:
     versions: list[str] = field(default_factory=list)
     configs: list[str] = field(default_factory=list)
     n_rows: int = 0
-    n_variants: int = 0          # distinct code bodies in the family
-    chunk_hash: str = ""         # full hash of the representative
+    n_variants: int = 0
+    chunk_hash: str = ""
 
 
 def _vkey(v: str) -> tuple:
@@ -98,3 +98,48 @@ def dedup_topk(rows: list[Row], k: int) -> list[Family]:
         f.configs.sort()
         f.n_variants = len(variants[key])
     return list(fams.values())
+
+
+def keyword_rows(conn: psycopg.Connection, query: str, *, snap: int | None, pool: int = 200) -> list[Row]:
+    """Lexical channel over code tokens (callee names, mnemonics, symbols)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            WITH kw AS (
+                SELECT hash, n_insns, ts_rank(tsv, q) AS rank
+                FROM chunks, plainto_tsquery('simple', %(q)s) q
+                WHERE tsv @@ q ORDER BY rank DESC LIMIT %(pool)s
+            )
+            SELECT kw.hash, b.project, b.version, b.compiler || '-' || b.opt, fv.name, kw.rank, kw.n_insns
+            FROM kw JOIN function_versions fv ON fv.chunk_hash = kw.hash
+            JOIN builds b ON b.id = fv.build_ref
+            WHERE {visible("fv", "%(snap)s") if snap is not None else "fv.valid_to IS NULL"}
+            ORDER BY kw.rank DESC, b.project, b.version, fv.name
+            """,
+            {"q": query, "pool": pool, "snap": snap},
+        )
+        return [Row(*r) for r in cur.fetchall()]
+
+
+def rrf(*ranked: list[Row], k: int = 60) -> list[Row]:
+    """Reciprocal rank fusion at chunk level; returns rows ordered by fused score."""
+    score: dict[str, float] = {}
+    first: dict[str, list[Row]] = {}
+    for lst in ranked:
+        seen = []
+        for r in lst:
+            if r.chunk_hash not in seen:
+                seen.append(r.chunk_hash)
+        for rank, h in enumerate(seen):
+            score[h] = score.get(h, 0.0) + 1.0 / (k + rank + 1)
+        for r in lst:
+            first.setdefault(r.chunk_hash, []).append(r)
+    out: list[Row] = []
+    for h in sorted(score, key=lambda h: (-score[h], h)):
+        seen_rows = set()
+        for r in first[h]:
+            key = (r.project, r.version, r.config, r.name)
+            if key not in seen_rows:
+                seen_rows.add(key)
+                out.append(Row(r.chunk_hash, r.project, r.version, r.config, r.name, round(score[h], 6), r.n_insns))
+    return out

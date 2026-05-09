@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS chunks (
     n_insns      INT NOT NULL,
     embedding    vector({dim}),
     embed_model  TEXT,
-    first_seen   BIGINT NOT NULL REFERENCES snapshots(id)
+    first_seen   BIGINT NOT NULL REFERENCES snapshots(id),
+    tsv          tsvector GENERATED ALWAYS AS (to_tsvector('simple', text)) STORED
 );
 
 CREATE TABLE IF NOT EXISTS builds (
@@ -69,6 +70,7 @@ CREATE TABLE IF NOT EXISTS ingest_log (
 );
 
 CREATE INDEX IF NOT EXISTS chunks_embedding_hnsw ON chunks USING hnsw (embedding vector_cosine_ops);
+CREATE INDEX IF NOT EXISTS chunks_tsv_gin ON chunks USING gin (tsv);
 CREATE INDEX IF NOT EXISTS fv_chunk ON function_versions (chunk_hash);
 CREATE INDEX IF NOT EXISTS fv_lineage ON function_versions (lineage);
 CREATE INDEX IF NOT EXISTS fv_validity ON function_versions (valid_from, valid_to);
