@@ -76,13 +76,17 @@ class Pager:
             p.level, p.tokens = level, est_tokens(text)
         p.last_touch, p.touches, p.released = self.clock, p.touches + 1, False
 
-    def search(self, query: str, k: int = 8, scope: str = "current") -> str:
+    def search(self, query: str, k: int = 8, scope: str = "current", project: str | None = None) -> str:
         self._tick()
         qvec = self.embedder.embed([query])[0]
         hist = scope == "history"
         dense = candidates(self.conn, qvec, snap=self.snapshot, include_history=hist, pool=max(100, 20 * k))
-        lexical = keyword_rows(self.conn, query, snap=self.snapshot, pool=100)
+        # lexical channel only for short, keyword-like queries (plainto_tsquery ANDs every term)
+        lexical = (keyword_rows(self.conn, query, snap=self.snapshot, pool=100)
+                   if not hist and len(query.split()) <= 12 else [])
         rows = rrf(dense, lexical) if lexical else dense
+        if project:
+            rows = [r for r in rows if r.project == project]
         fams = dedup_topk(rows, k)
         lines = [f"# search · snapshot {self.snapshot} · scope={scope} · {len(fams)} families"]
         for f in fams:
