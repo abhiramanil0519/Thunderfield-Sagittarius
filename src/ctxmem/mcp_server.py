@@ -81,7 +81,27 @@ else:
 
 
 def main() -> None:
-    server.run("stdio")
+    if os.environ.get("CTXMEM_TRANSPORT", "stdio") != "http":
+        server.run("stdio")
+        return
+    import uvicorn
+    token = os.environ.get("CTXMEM_TOKEN", "")
+    if not token:
+        raise SystemExit("CTXMEM_TOKEN must be set for HTTP mode")
+    app = server.streamable_http_app()
+
+    async def gated(scope, receive, send):
+        if scope["type"] == "http":
+            auth = dict(scope.get("headers") or []).get(b"authorization", b"").decode()
+            if auth != f"Bearer {token}":
+                await send({"type": "http.response.start", "status": 401,
+                            "headers": [(b"content-type", b"text/plain")]})
+                await send({"type": "http.response.body", "body": b"unauthorized"})
+                return
+        await app(scope, receive, send)
+
+    uvicorn.run(gated, host=os.environ.get("CTXMEM_HOST", "0.0.0.0"),
+                port=int(os.environ.get("CTXMEM_PORT", "8765")), log_level="warning")
 
 
 if __name__ == "__main__":
