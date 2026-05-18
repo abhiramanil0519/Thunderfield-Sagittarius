@@ -81,19 +81,28 @@ else:
 
 
 def main() -> None:
+    """stdio by default. CTXMEM_TRANSPORT=http serves streamable HTTP for remote clients,
+    gated by a bearer token (CTXMEM_TOKEN) because the port is reachable from the network.
+    Note: one server process = one shared pager session (fine for a single user)."""
     if os.environ.get("CTXMEM_TRANSPORT", "stdio") != "http":
         server.run("stdio")
         return
+    import hmac
+
     import uvicorn
+    from mcp.server.transport_security import TransportSecuritySettings
+
     token = os.environ.get("CTXMEM_TOKEN", "")
-    if not token:
-        raise SystemExit("CTXMEM_TOKEN must be set for HTTP mode")
-    app = server.streamable_http_app()
+    if len(token) < 24:
+        raise SystemExit("CTXMEM_TOKEN must be set (>= 24 chars) for HTTP mode")
+    # Host-header checks assume localhost; access is controlled by the bearer token instead.
+    app = server.streamable_http_app(
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
 
     async def gated(scope, receive, send):
         if scope["type"] == "http":
             auth = dict(scope.get("headers") or []).get(b"authorization", b"").decode()
-            if auth != f"Bearer {token}":
+            if not hmac.compare_digest(auth, f"Bearer {token}"):
                 await send({"type": "http.response.start", "status": 401,
                             "headers": [(b"content-type", b"text/plain")]})
                 await send({"type": "http.response.body", "body": b"unauthorized"})
