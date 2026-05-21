@@ -45,6 +45,15 @@ def cmd_stats(a) -> None:
               f"{funcs * per_chunk:.1f}s  -> {funcs / max(new, 1):.2f}x more embedding work")
 
 
+def cmd_tasks(a) -> None:
+    from .bench.tasks import generate, save
+    from .db import connect
+    with connect() as conn:
+        tasks = generate(conn, n=a.n, seed=a.seed)
+    save(tasks, a.out)
+    print(f"wrote {len(tasks)} tasks to {a.out}")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ctxmem")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -56,6 +65,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--limit", type=int, help="ingest only the first N builds of the feed")
     p.set_defaults(fn=cmd_ingest)
     p = sub.add_parser("stats"); p.set_defaults(fn=cmd_stats)
+
+    home = settings.home
+    p = sub.add_parser("tasks", help="generate benchmark tasks with ground truth")
+    p.add_argument("--n", type=int, default=40); p.add_argument("--seed", type=int, default=7)
+    p.add_argument("--out", default=str(home / "tasks.jsonl")); p.set_defaults(fn=cmd_tasks)
 
     a = ap.parse_args(argv)
     a.fn(a)
