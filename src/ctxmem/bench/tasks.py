@@ -1,4 +1,12 @@
-"""Benchmark tasks with ground truth taken from the index itself."""
+"""Benchmark tasks with ground truth taken from the index itself.
+
+Task: "Here is the assembly of a function from a stripped build (compiler config given).
+Identify the library + function, and list the releases in which its code changed."
+
+Internal call targets and data symbols are masked to mimic a stripped binary; calls to
+external/libc functions keep their names (as PLT imports would). Ground truth = the
+releases where the lineage's content hash differs from the previous release.
+"""
 from __future__ import annotations
 
 import json
@@ -46,8 +54,18 @@ def generate(conn: psycopg.Connection, n: int = 20, seed: int = 7, min_insns: in
         for proj, name in cur.fetchall():
             internal_by_proj.setdefault(proj, set()).add(name)
 
-    rnd.shuffle(lineages)
-    picked = lineages[:n]
+    # stratify across projects so no single library dominates
+    by_proj: dict[str, list] = {}
+    for row in lineages:
+        by_proj.setdefault(row[1], []).append(row)
+    for rows in by_proj.values():
+        rnd.shuffle(rows)
+    picked, projs = [], sorted(by_proj)
+    while len(picked) < n and any(by_proj.values()):
+        for p in projs:
+            if by_proj[p] and len(picked) < n:
+                picked.append(by_proj[p].pop())
+
     tasks = []
     with conn.cursor() as cur:
         for lid, proj, cfg, name, versions, hashes, _ in picked:
@@ -83,8 +101,7 @@ def grade(task: dict, answer: dict | None) -> dict:
         return {"identified": False, "changed_exact": False, "changed_f1": 0.0}
     ident = (answer.get("project", "").strip().lower() == t["project"].lower()
              and answer.get("function", "").strip() == t["function"])
-    # BUG: fails if model returns "v1.2.12" instead of "1.2.12"
-    got = {v.strip() for v in answer.get("changed_in", [])}
+    got = {v.strip().lstrip("v") for v in answer.get("changed_in", [])}
     want = set(t["changed_in"])
     tp = len(got & want)
     prec = tp / len(got) if got else (1.0 if not want else 0.0)
