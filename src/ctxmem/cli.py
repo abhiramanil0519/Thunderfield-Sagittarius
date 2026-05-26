@@ -67,6 +67,33 @@ def cmd_offline(a) -> None:
     print(json.dumps(res, indent=1))
 
 
+def cmd_run(a) -> None:
+    import anthropic
+
+    from .bench.tasks import grade, load
+    from .db import connect
+    from .harness.agent import ARMS, run_task
+    from .memory.pager import Pager
+    client = anthropic.Anthropic()
+    emb = _embedder(False)
+    tasks = load(a.tasks)[: a.n]
+    spent = 0.0
+    with connect() as conn, open(a.out, "a") as out:
+        conn.autocommit = True
+        for t in tasks:
+            for arm_name in a.arms.split(","):
+                if spent >= a.max_usd:
+                    print(f"budget reached (${spent:.2f} >= ${a.max_usd:.2f}); stopping"); return
+                pager = Pager(conn, emb)
+                res = run_task(client, t, ARMS[arm_name], pager,
+                               log=(lambda s: print(s, file=sys.stderr)) if a.verbose else None)
+                spent += res.cost()
+                row = {**res.summary(), **grade(t, res.answer), "answer": res.answer}
+                out.write(json.dumps(row) + "\n"); out.flush()
+                print(json.dumps({k: row[k] for k in ("task", "arm", "identified", "changed_f1", "turns",
+                                                      "peak_context", "cache_read_ratio", "cost_usd")}), flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ctxmem")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -88,6 +115,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tasks", default=str(home / "tasks.jsonl")); p.add_argument("--k", type=int, default=8)
     p.add_argument("--fake", action="store_true"); p.add_argument("--out", default=str(home / "offline.json"))
     p.set_defaults(fn=cmd_offline)
+
+    p = sub.add_parser("run", help="LLM benchmark via the Claude API (costs money)")
+    p.add_argument("--tasks", default=str(home / "tasks.jsonl")); p.add_argument("--n", type=int, default=5)
+    p.add_argument("--arms", default="naive,paged")
+    p.add_argument("--max-usd", type=float, required=True, help="hard spend cap for this run")
+    p.add_argument("--verbose", action="store_true")
+    p.add_argument("--out", default=str(home / "runs.jsonl")); p.set_defaults(fn=cmd_run)
 
     a = ap.parse_args(argv)
     a.fn(a)

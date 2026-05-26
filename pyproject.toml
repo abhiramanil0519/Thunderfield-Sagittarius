@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ctxmem"
 version = "0.1.0"
-description = "A memory hierarchy for agent context"
+description = "A memory hierarchy for agent context: content-addressed, snapshot-versioned RAG + handle-paging MCP + cache-aware harness"
 requires-python = ">=3.11"
 dependencies = [
   "psycopg[binary]>=3.2",
@@ -13,6 +13,7 @@ dependencies = [
   "numpy>=1.26",
   "sentence-transformers>=3.0",
   "mcp>=1.2",
+  "anthropic>=0.40",
 ]
 
 [project.optional-dependencies]
