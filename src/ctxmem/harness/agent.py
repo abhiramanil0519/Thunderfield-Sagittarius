@@ -62,9 +62,21 @@ NAIVE_TOOLS = [
 class Arm:
     name: str
     tools: str
+    clearing: dict | None = None
 
 
-ARMS = {"naive": Arm("naive", "naive"), "paged": Arm("paged", "paged")}
+ARMS = {
+    "naive":          Arm("naive", "naive"),
+    "naive+clear":    Arm("naive+clear", "naive", {"type": "clear_tool_uses_20250919",
+                                                    "trigger": {"type": "input_tokens", "value": 30000},
+                                                    "keep": {"type": "tool_uses", "value": 3},
+                                                    "clear_at_least": {"type": "input_tokens", "value": 10000}}),
+    "paged":          Arm("paged", "paged"),
+    "paged+clear":    Arm("paged+clear", "paged", {"type": "clear_tool_uses_20250919",
+                                                    "trigger": {"type": "input_tokens", "value": 30000},
+                                                    "keep": {"type": "tool_uses", "value": 3},
+                                                    "clear_at_least": {"type": "input_tokens", "value": 10000}}),
+}
 
 
 @dataclass
@@ -132,19 +144,31 @@ class ToolBox:
         raise ValueError(f"unknown tool {name}")
 
 
-def run_task(client: anthropic.Anthropic, task: dict, arm: Arm, pager, *, max_turns: int = 16, log=None) -> RunResult:
+def run_task(client: anthropic.Anthropic, task: dict, arm: Arm, pager, *, max_turns: int = 16,
+             effort: str = "medium", log=None) -> RunResult:
     box = ToolBox(arm, pager)
     tools = box.schemas()
     messages: list[dict] = [{"role": "user", "content": task["prompt"]}]
     res = RunResult(task["id"], arm.name, None, "max_turns")
+    kwargs: dict[str, Any] = dict(model=MODEL, max_tokens=8000, system=SYSTEM, tools=tools,
+                                  cache_control={"type": "ephemeral"}, output_config={"effort": effort})
+    betas = []
+    if arm.clearing:
+        betas.append("context-management-2025-06-27")
+        kwargs["context_management"] = {"edits": [arm.clearing]}
 
     for i in range(max_turns):
         t0 = time.perf_counter()
-        resp = client.messages.create(model=MODEL, max_tokens=8000, system=SYSTEM, tools=tools, messages=messages)
+        try:
+            resp = client.beta.messages.create(messages=messages, betas=betas, **kwargs) if betas \
+                else client.messages.create(messages=messages, **kwargs)
+        except anthropic.APIStatusError as e:
+            res.stop, res.error = "api_error", f"{e.status_code}: {e.message}"[:500]
+            break
         u = resp.usage
         cr, cw = u.cache_read_input_tokens or 0, u.cache_creation_input_tokens or 0
         turn = Turn(i, u.input_tokens, cr, cw, u.output_tokens, u.input_tokens + cr + cw, [], 0,
-                    round(time.perf_counter() - t0, 2))
+                    round(time.perf_counter() - t0, 2), getattr(resp, "context_management", None))
         res.turns.append(turn)
         messages.append({"role": "assistant", "content": resp.content})
         if resp.stop_reason != "tool_use":

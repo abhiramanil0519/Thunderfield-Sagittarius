@@ -85,7 +85,7 @@ def cmd_run(a) -> None:
                 if spent >= a.max_usd:
                     print(f"budget reached (${spent:.2f} >= ${a.max_usd:.2f}); stopping"); return
                 pager = Pager(conn, emb)
-                res = run_task(client, t, ARMS[arm_name], pager,
+                res = run_task(client, t, ARMS[arm_name], pager, effort=a.effort,
                                log=(lambda s: print(s, file=sys.stderr)) if a.verbose else None)
                 spent += res.cost()
                 row = {**res.summary(), **grade(t, res.answer), "answer": res.answer}
@@ -118,9 +118,9 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("run", help="LLM benchmark via the Claude API (costs money)")
     p.add_argument("--tasks", default=str(home / "tasks.jsonl")); p.add_argument("--n", type=int, default=5)
-    p.add_argument("--arms", default="naive,paged")
+    p.add_argument("--arms", default="naive,paged,naive+clear,paged+clear")
     p.add_argument("--max-usd", type=float, required=True, help="hard spend cap for this run")
-    p.add_argument("--verbose", action="store_true")
+    p.add_argument("--effort", default="medium"); p.add_argument("--verbose", action="store_true")
     p.add_argument("--out", default=str(home / "runs.jsonl")); p.set_defaults(fn=cmd_run)
 
     a = ap.parse_args(argv)
