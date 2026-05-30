@@ -61,8 +61,8 @@ NAIVE_TOOLS = [
 @dataclass
 class Arm:
     name: str
-    tools: str
-    clearing: dict | None = None
+    tools: str                      # "paged" | "naive"
+    clearing: dict | None = None    # server-side context-editing edit, or None
 
 
 ARMS = {
@@ -120,12 +120,14 @@ class RunResult:
 
 
 class ToolBox:
+    """Executes tool calls against the pager (paged arm) or the naive baseline."""
+
     def __init__(self, arm: Arm, pager):
         self.arm, self.pager = arm, pager
 
     def schemas(self) -> list[dict]:
         tools = NAIVE_TOOLS if self.arm.tools == "naive" else PAGED_TOOLS
-        return tools + [SUBMIT_TOOL]
+        return sorted(tools, key=lambda t: t["name"]) + [SUBMIT_TOOL]      # frozen, deterministic
 
     def call(self, name: str, args: dict) -> str:
         p = self.pager
@@ -170,7 +172,7 @@ def run_task(client: anthropic.Anthropic, task: dict, arm: Arm, pager, *, max_tu
         turn = Turn(i, u.input_tokens, cr, cw, u.output_tokens, u.input_tokens + cr + cw, [], 0,
                     round(time.perf_counter() - t0, 2), getattr(resp, "context_management", None))
         res.turns.append(turn)
-        messages.append({"role": "assistant", "content": resp.content})
+        messages.append({"role": "assistant", "content": resp.content})     # append verbatim (thinking intact)
         if resp.stop_reason != "tool_use":
             res.stop = resp.stop_reason
             break
@@ -180,13 +182,17 @@ def run_task(client: anthropic.Anthropic, task: dict, arm: Arm, pager, *, max_tu
                 continue
             turn.tool_calls.append(block.name)
             if block.name == "submit_answer":
-                res.answer, res.stop = block.input, "submitted"
+                res.answer, res.stop = dict(block.input), "submitted"
                 results.append({"type": "tool_result", "tool_use_id": block.id, "content": "received"})
                 continue
-            out = box.call(block.name, block.input)
-            results.append({"type": "tool_result", "tool_use_id": block.id, "content": out})
+            try:
+                out = box.call(block.name, dict(block.input))
+                results.append({"type": "tool_result", "tool_use_id": block.id, "content": out})
+            except Exception as e:  # tool errors go back to the model, never dropped
+                out = f"error: {e}"
+                results.append({"type": "tool_result", "tool_use_id": block.id, "content": out, "is_error": True})
             turn.tool_result_chars += len(out)
-        messages.append({"role": "user", "content": results})
+        messages.append({"role": "user", "content": results})               # all results in one message
         if log:
             log(json.dumps({"task": task["id"], "arm": arm.name, **asdict(turn)}, default=str))
         if res.stop == "submitted":
