@@ -1,9 +1,14 @@
 """Retrieval with version-aware dedup (problem P5) at a pinned snapshot (problem P4)."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 
 import psycopg
+
+# which vector column to search: "embedding" (original) or "embedding_masked" (stripped-view index)
+EMBED_COLUMN = {"embedding": "embedding", "embedding_masked": "embedding_masked"}[
+    os.environ.get("CTXMEM_EMBED_COLUMN", "embedding")]
 
 from ..db import visible
 
@@ -30,8 +35,8 @@ class Family:
     versions: list[str] = field(default_factory=list)
     configs: list[str] = field(default_factory=list)
     n_rows: int = 0
-    n_variants: int = 0
-    chunk_hash: str = ""
+    n_variants: int = 0          # distinct code bodies in the family
+    chunk_hash: str = ""         # full hash of the representative
 
 
 def _vkey(v: str) -> tuple:
@@ -53,8 +58,8 @@ def candidates(conn: psycopg.Connection, qvec, *, snap: int | None, pool: int = 
         cur.execute(
             f"""
             WITH ann AS (
-                SELECT hash, n_insns, {"text," if with_text else ""} embedding <=> %(q)s AS dist
-                FROM chunks ORDER BY embedding <=> %(q)s LIMIT %(pool)s
+                SELECT hash, n_insns, {"text," if with_text else ""} {EMBED_COLUMN} <=> %(q)s AS dist
+                FROM chunks ORDER BY {EMBED_COLUMN} <=> %(q)s LIMIT %(pool)s
             )
             SELECT ann.hash, b.project, b.version, b.compiler || '-' || b.opt, fv.name,
                    1 - ann.dist, ann.n_insns {", ann.text" if with_text else ""}
