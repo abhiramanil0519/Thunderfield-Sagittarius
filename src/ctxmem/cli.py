@@ -74,6 +74,10 @@ def cmd_run(a) -> None:
     from .db import connect
     from .harness.agent import ARMS, run_task
     from .memory.pager import Pager
+    import os
+    key_file = settings.home / "anthropic.key"          # outside OneDrive / the repo; chmod 600
+    if not os.environ.get("ANTHROPIC_API_KEY") and key_file.exists():
+        os.environ["ANTHROPIC_API_KEY"] = key_file.read_text().strip()
     client = anthropic.Anthropic()
     emb = _embedder(False)
     tasks = load(a.tasks)[: a.n]

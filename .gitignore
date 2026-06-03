@@ -8,17 +8,32 @@ dist/
 .venv/
 venv/
 
-# Generated data and corpus
+# Secrets (never commit)
+*.key
+*.token
+.env
+.env.*
+nvidia.key
+anthropic.key
+mcp.token
+
+# Generated data and corpus (large, rebuilt by corpus/build.sh and ctxmem ingest)
 corpus/*
 !corpus/build.sh
 functions.jsonl
+tasks.jsonl
+runs*.jsonl
 *.so
 *.o
 *.a
 
-# Logs and OS
+# Logs and local runtime files
 *.log
 *.err
 *.pid
+
+# Editors and OS
 .vscode/
+.idea/
 .DS_Store
+Thumbs.db
