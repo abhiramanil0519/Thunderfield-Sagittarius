@@ -98,6 +98,27 @@ def cmd_run(a) -> None:
                                                       "peak_context", "cache_read_ratio", "cost_usd")}), flush=True)
 
 
+def cmd_run_nim(a) -> None:
+    from .bench.tasks import grade, load
+    from .db import connect
+    from .harness.nim import NIM_ARMS, nim_client, run_task_nim
+    from .memory.pager import Pager
+    client = nim_client()
+    emb = _embedder(False)
+    tasks = load(a.tasks)[: a.n]
+    with connect() as conn, open(a.out, "a") as out:
+        conn.autocommit = True
+        for t in tasks:
+            for arm_name in a.arms.split(","):
+                res = run_task_nim(client, a.model, t, NIM_ARMS[arm_name], Pager(conn, emb),
+                                   log=(lambda s: print(s, file=sys.stderr)) if a.verbose else None)
+                row = {**res.summary(), **grade(t, res.answer), "answer": res.answer}
+                out.write(json.dumps(row) + "\n"); out.flush()
+                print(json.dumps({k: row[k] for k in ("task", "arm", "stop", "identified", "changed_f1", "turns",
+                                                      "peak_prompt_tokens", "prompt_tokens", "prefix_reuse",
+                                                      "evictions")}), flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ctxmem")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -126,6 +147,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-usd", type=float, required=True, help="hard spend cap for this run")
     p.add_argument("--effort", default="medium"); p.add_argument("--verbose", action="store_true")
     p.add_argument("--out", default=str(home / "runs.jsonl")); p.set_defaults(fn=cmd_run)
+
+    p = sub.add_parser("run-nim", help="LLM benchmark on NVIDIA NIM (free tier, rate-limited)")
+    p.add_argument("--model", required=True)
+    p.add_argument("--tasks", default=str(home / "tasks.jsonl"))
+    p.add_argument("--n", type=int, default=10)
+    p.add_argument("--arms", default="naive,paged")
+    p.add_argument("--verbose", action="store_true")
+    p.add_argument("--out", default=str(home / "runs_nim.jsonl")); p.set_defaults(fn=cmd_run_nim)
 
     a = ap.parse_args(argv)
     a.fn(a)
