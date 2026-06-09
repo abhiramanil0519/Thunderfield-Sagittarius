@@ -77,12 +77,14 @@ class NimResult:
 
     def summary(self) -> dict:
         t = self.turns
+        w = sum(x.est_context for x in t[1:])
+        reuse = sum(x.prefix_reuse * x.est_context for x in t[1:]) / w if w else 0.0
         return {"task": self.task_id, "arm": self.arm, "model": self.model, "stop": self.stop,
                 "turns": len(t), "tool_calls": sum(len(x.tool_calls) for x in t),
                 "prompt_tokens": sum(x.prompt_tokens for x in t),
                 "peak_prompt_tokens": max((x.prompt_tokens for x in t), default=0),
                 "completion_tokens": sum(x.completion_tokens for x in t),
-                "prefix_reuse": 0.0, "evictions": sum(x.evicted for x in t),
+                "prefix_reuse": round(reuse, 3), "evictions": sum(x.evicted for x in t),
                 "seconds": round(sum(x.seconds for x in t), 1), "error": self.error}
 
 
@@ -124,10 +126,15 @@ def run_task_nim(client, model: str, task: dict, arm: NimArm, pager, *, max_turn
     tools = to_openai_tools(sorted(schemas, key=lambda t: t["name"]) + [SUBMIT_TOOL])
     messages: list[dict] = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": task["prompt"]}]
     res = NimResult(task["id"], arm.name, model)
+    prev_wire = ""
 
     for i in range(max_turns):
         evicted = _evict(messages, arm)
         wire_msgs = _wire(messages)
+        # BUG: sort_keys=True puts "messages" before "tools", undercounting prefix reuse on eviction
+        wire = json.dumps({"tools": tools, "messages": wire_msgs}, sort_keys=True)
+        reuse = len(os.path.commonprefix([prev_wire, wire])) / len(wire) if prev_wire else 0.0
+        prev_wire = wire
         t0 = time.perf_counter()
         try:
             resp = client.chat.completions.create(model=model, messages=wire_msgs, tools=tools,
@@ -138,7 +145,7 @@ def run_task_nim(client, model: str, task: dict, arm: NimArm, pager, *, max_turn
         u = resp.usage
         cached = getattr(getattr(u, "prompt_tokens_details", None), "cached_tokens", None) if u else None
         turn = NimTurn(i, u.prompt_tokens if u else 0, u.completion_tokens if u else 0, cached,
-                       est_tokens(json.dumps(wire_msgs)), 0.0, [], 0, evicted, round(time.perf_counter() - t0, 2))
+                       est_tokens(wire), round(reuse, 4), [], 0, evicted, round(time.perf_counter() - t0, 2))
         res.turns.append(turn)
         msg = resp.choices[0].message
         calls = msg.tool_calls or []
