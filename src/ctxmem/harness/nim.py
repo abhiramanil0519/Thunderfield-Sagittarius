@@ -131,8 +131,8 @@ def run_task_nim(client, model: str, task: dict, arm: NimArm, pager, *, max_turn
     for i in range(max_turns):
         evicted = _evict(messages, arm)
         wire_msgs = _wire(messages)
-        # BUG: sort_keys=True puts "messages" before "tools", undercounting prefix reuse on eviction
-        wire = json.dumps({"tools": tools, "messages": wire_msgs}, sort_keys=True)
+        # render order as providers do: tools, then messages (a sort_keys dict would put tools last)
+        wire = json.dumps(tools, sort_keys=True) + json.dumps(wire_msgs, sort_keys=True)
         reuse = len(os.path.commonprefix([prev_wire, wire])) / len(wire) if prev_wire else 0.0
         prev_wire = wire
         t0 = time.perf_counter()
