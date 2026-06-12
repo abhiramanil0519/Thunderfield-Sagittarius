@@ -1,4 +1,15 @@
-"""Provider-neutral research harness over an OpenAI-compatible endpoint (NVIDIA NIM by default)."""
+"""Provider-neutral research harness over an OpenAI-compatible endpoint (NVIDIA NIM by default).
+
+Same tools, pager, tasks and grading as the Claude harness (agent.py); what differs:
+
+* Eviction is client-side, with high/low watermarks (no server-side clearing on NIM).
+  Evicted tool results become a stub; on the paged arm the stub keeps the handles, so the
+  agent can re-page exactly what it needs. On the naive arm the content is simply gone.
+* Prompt-cache effects are measured provider-independently as *prefix reuse*: the fraction
+  of each request (serialized tools + messages) that is byte-identical to the previous
+  request's prefix. That is the upper bound any prefix/KV cache can reuse. Every eviction
+  edits history and breaks the prefix at that point; watermark batching amortizes it.
+"""
 from __future__ import annotations
 
 import json
@@ -17,10 +28,10 @@ HANDLE_RE = re.compile(r"c:[0-9a-f]{12}")
 @dataclass
 class NimArm:
     name: str
-    tools: str
-    evict_high: int | None = None
-    evict_low: int = 0
-    keep_last: int = 2
+    tools: str                        # "naive" | "paged"
+    evict_high: int | None = None     # est. tokens; evict when context exceeds this
+    evict_low: int = 0                # ...down to this
+    keep_last: int = 2                # never evict the most recent N tool results
 
 
 NIM_ARMS = {
@@ -58,7 +69,7 @@ class NimTurn:
     completion_tokens: int
     cached_tokens: int | None
     est_context: int
-    prefix_reuse: float
+    prefix_reuse: float               # fraction of this request identical to previous request's prefix
     tool_calls: list[str]
     tool_result_chars: int
     evicted: int
@@ -77,6 +88,7 @@ class NimResult:
 
     def summary(self) -> dict:
         t = self.turns
+        # token-weighted prefix reuse across the run (first request has nothing to reuse)
         w = sum(x.est_context for x in t[1:])
         reuse = sum(x.prefix_reuse * x.est_context for x in t[1:]) / w if w else 0.0
         return {"task": self.task_id, "arm": self.arm, "model": self.model, "stop": self.stop,
@@ -123,12 +135,15 @@ def run_task_nim(client, model: str, task: dict, arm: NimArm, pager, *, max_turn
                  temperature: float = 0.0, log=None) -> NimResult:
     box = ToolBox(Arm(arm.name, arm.tools), pager)
     schemas = (NAIVE_TOOLS if arm.tools == "naive" else PAGED_TOOLS)
-    tools = to_openai_tools(sorted(schemas, key=lambda t: t["name"]) + [SUBMIT_TOOL])
+    tools = to_openai_tools(sorted(schemas, key=lambda t: t["name"]) + [SUBMIT_TOOL])   # frozen order
     messages: list[dict] = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": task["prompt"]}]
     res = NimResult(task["id"], arm.name, model)
     prev_wire = ""
+    nudged = False
 
     for i in range(max_turns):
+        if i == max_turns - 2 and res.answer is None:   # turn budget: force a best-effort answer
+            messages.append({"role": "user", "content": "Turn limit almost reached: call submit_answer now with your best answer."})
         evicted = _evict(messages, arm)
         wire_msgs = _wire(messages)
         # render order as providers do: tools, then messages (a sort_keys dict would put tools last)
@@ -139,7 +154,7 @@ def run_task_nim(client, model: str, task: dict, arm: NimArm, pager, *, max_turn
         try:
             resp = client.chat.completions.create(model=model, messages=wire_msgs, tools=tools,
                                                   tool_choice="auto", temperature=temperature, max_tokens=4096)
-        except Exception as e:
+        except Exception as e:  # rate limits are retried by the client; anything left is recorded
             res.stop, res.error = "api_error", f"{type(e).__name__}: {e}"[:500]
             break
         u = resp.usage
@@ -154,11 +169,20 @@ def run_task_nim(client, model: str, task: dict, arm: NimArm, pager, *, max_turn
                                              "function": {"name": c.function.name, "arguments": c.function.arguments}}
                                             for c in calls]} if calls else {})})
         if not calls:
-            res.stop = "no_tool_call"
-            break
+            if nudged:
+                res.stop = "no_tool_call"
+                break
+            nudged = True       # some models answer in prose: ask once for the tool call
+            messages.append({"role": "user", "content": "Call submit_answer with your final answer."})
+            continue
         for c in calls:
             turn.tool_calls.append(c.function.name)
-            args = json.loads(c.function.arguments or "{}")
+            try:
+                args = json.loads(c.function.arguments or "{}")
+            except json.JSONDecodeError as e:
+                out = f"error: arguments were not valid JSON ({e})"
+                messages.append({"role": "tool", "tool_call_id": c.id, "content": out})
+                continue
             if c.function.name == "submit_answer":
                 res.answer, res.stop = args, "submitted"
                 out = "received"
