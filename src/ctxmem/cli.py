@@ -98,6 +98,28 @@ def cmd_run(a) -> None:
                                                       "peak_context", "cache_read_ratio", "cost_usd")}), flush=True)
 
 
+PREFERRED_NIM = ["qwen/qwen3-coder-480b-a35b-instruct", "moonshotai/kimi-k2-instruct",
+                 "openai/gpt-oss-120b", "meta/llama-3.3-70b-instruct"]
+
+
+def cmd_nim_models(a) -> None:
+    """List models on the endpoint and probe whether each preferred one does tool calling."""
+    from .harness.nim import nim_client
+    client = nim_client()
+    ids = sorted(m.id for m in client.models.list().data)
+    print(f"{len(ids)} models available")
+    probe_tool = [{"type": "function", "function": {"name": "ping", "description": "Reply via this tool.",
+                   "parameters": {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]}}}]
+    for m in (a.models.split(",") if a.models else [m for m in PREFERRED_NIM if m in ids]):
+        try:
+            r = client.chat.completions.create(model=m, max_tokens=64, temperature=0, tools=probe_tool,
+                                               messages=[{"role": "user", "content": "Call ping with x='ok'."}])
+            ok = bool(r.choices[0].message.tool_calls)
+            print(f"  {m}: tool_calls={'yes' if ok else 'NO'}")
+        except Exception as e:
+            print(f"  {m}: error {type(e).__name__}: {str(e)[:120]}")
+
+
 def cmd_run_nim(a) -> None:
     from .bench.tasks import grade, load
     from .db import connect
@@ -105,7 +127,7 @@ def cmd_run_nim(a) -> None:
     from .memory.pager import Pager
     client = nim_client()
     emb = _embedder(False)
-    tasks = load(a.tasks)[: a.n]
+    tasks = load(a.tasks)[a.offset: a.offset + a.n]
     with connect() as conn, open(a.out, "a") as out:
         conn.autocommit = True
         for t in tasks:
@@ -148,11 +170,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--effort", default="medium"); p.add_argument("--verbose", action="store_true")
     p.add_argument("--out", default=str(home / "runs.jsonl")); p.set_defaults(fn=cmd_run)
 
+    p = sub.add_parser("nim-models", help="list NVIDIA NIM models and probe tool calling")
+    p.add_argument("--models", help="comma-separated ids to probe (default: preferred list)")
+    p.set_defaults(fn=cmd_nim_models)
+
     p = sub.add_parser("run-nim", help="LLM benchmark on NVIDIA NIM (free tier, rate-limited)")
     p.add_argument("--model", required=True)
     p.add_argument("--tasks", default=str(home / "tasks.jsonl"))
-    p.add_argument("--n", type=int, default=10)
-    p.add_argument("--arms", default="naive,paged")
+    p.add_argument("--n", type=int, default=10); p.add_argument("--offset", type=int, default=0)
+    p.add_argument("--arms", default="naive,paged,naive+evict,paged+evict")
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--out", default=str(home / "runs_nim.jsonl")); p.set_defaults(fn=cmd_run_nim)
 
