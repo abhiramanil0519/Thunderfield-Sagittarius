@@ -64,7 +64,7 @@ def cmd_offline(a) -> None:
         res = evaluate(conn, emb, load(a.tasks), k=a.k)
     if a.out:
         Path(a.out).write_text(json.dumps(res, indent=1))
-    print(json.dumps(res, indent=1))
+    print(json.dumps({k: v for k, v in res.items() if k != "per_task"}, indent=1))
 
 
 def cmd_run(a) -> None:

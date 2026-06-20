@@ -1,4 +1,16 @@
-"""Offline (no-LLM) benchmark of the tool surfaces: what does each return, at what token cost?"""
+"""Offline (no-LLM) benchmark of the tool surfaces: what does each return, at what token cost?
+
+For every task query, compare:
+  naive   - top-k function rows with full code (typical RAG MCP)
+  paged   - one search listing + one expand(summary) of the top family (ctxmem)
+
+Measured per task:
+  hit@1 / hit@k     - is the true (project, function) the top / among the returned results?
+  distinct@k        - distinct functions among k results (dedup effect, P5)
+  history coverage  - fraction of the lineage's releases whose code identity is visible in
+                      the returned text (what the agent needs for 'which releases changed')
+  tokens            - estimated tokens of returned text (chars/4; same estimator for both)
+"""
 from __future__ import annotations
 
 import statistics as st
@@ -51,6 +63,7 @@ def evaluate(conn, embedder, tasks: list[dict], k: int = 8) -> dict:
         return {"hit@1": round(st.mean(x["hit1"] for x in xs), 3), f"hit@{k}": round(st.mean(x["hitk"] for x in xs), 3),
                 f"distinct@{k}": round(st.mean(x["distinct"] for x in xs), 2),
                 "history_coverage": round(st.mean(x["coverage"] for x in xs), 3),
-                "tokens_mean": round(st.mean(x["tokens"] for x in xs))}
+                "tokens_mean": round(st.mean(x["tokens"] for x in xs)),
+                "tokens_p90": round(sorted(x["tokens"] for x in xs)[int(0.9 * (len(xs) - 1))])}
 
     return {"n_tasks": len(rows_out), "k": k, "naive": agg("naive"), "paged": agg("paged"), "per_task": rows_out}
