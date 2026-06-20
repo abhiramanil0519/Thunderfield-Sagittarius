@@ -1,5 +1,19 @@
 """Handle-based paging of retrieval results into an agent's context (problem P1).
 
+The agent's context window is treated like VRAM: scarce, expensive, and shared by
+everything the agent reads. Instead of dumping full chunks, every tool returns
+*handles* plus one-line summaries; detail is paged in on demand at increasing levels:
+
+    listing  (search result line, ~25 tokens)
+    summary  (versions / variants / callees / constants, ~100 tokens)
+    code     (first N normalized instructions)
+    full     (everything, capped)
+
+The pager keeps a server-side working set of what has been paged in, at which level,
+at what (estimated) token cost and when it was last touched. It tells the harness which
+pages are cold and safe to evict, and which pages went stale because the index changed
+after the session pinned its snapshot (cache coherence, problem P4).
+
 All output is deterministic: same state -> byte-identical text (prompt-cache friendly, P2).
 """
 from __future__ import annotations
@@ -9,6 +23,7 @@ from dataclasses import dataclass, field
 
 import psycopg
 
+from ..db import visible
 from ..retrieve.search import Family, candidates, dedup_topk, keyword_rows, rrf
 
 LEVELS = ("listing", "summary", "code", "full")
@@ -16,6 +31,7 @@ FULL_CAP_LINES = 400
 
 
 def est_tokens(text: str) -> int:
+    """Cheap live estimate (~4 chars/token). Benchmarks use API-reported usage instead."""
     return max(1, len(text) // 4)
 
 
@@ -37,12 +53,13 @@ class Page:
 class Pager:
     conn: psycopg.Connection
     embedder: object
-    snapshot: int | None = None
-    idle_calls: int = 4
+    snapshot: int | None = None         # pinned snapshot; None -> pin to latest on first use
+    idle_calls: int = 4                 # pages untouched this many calls become evictable
     pages: dict[str, Page] = field(default_factory=dict)
     clock: int = 0
     stats: dict[str, int] = field(default_factory=lambda: {"calls": 0, "tokens_out": 0})
 
+    # ------------------------------------------------------------------ helpers
     def _tick(self) -> None:
         self.clock += 1
         self.stats["calls"] += 1
@@ -76,6 +93,7 @@ class Pager:
             p.level, p.tokens = level, est_tokens(text)
         p.last_touch, p.touches, p.released = self.clock, p.touches + 1, False
 
+    # ------------------------------------------------------------------ tools
     def search(self, query: str, k: int = 8, scope: str = "current", project: str | None = None) -> str:
         self._tick()
         qvec = self.embedder.embed([query])[0]
@@ -138,10 +156,10 @@ class Pager:
         consts = sorted({c for row in occ for c in row[5]})
         with self.conn.cursor() as cur:
             cur.execute(
-                """SELECT fv.chunk_hash, b.version, b.compiler || '-' || b.opt
-                   FROM function_versions fv JOIN builds b ON b.id = fv.build_ref
-                   WHERE b.project = %(p)s AND fv.name = %(n)s AND fv.valid_from <= %(snap)s
-                   ORDER BY b.version, 3""",
+                f"""SELECT fv.chunk_hash, b.version, b.compiler || '-' || b.opt
+                    FROM function_versions fv JOIN builds b ON b.id = fv.build_ref
+                    WHERE b.project = %(p)s AND fv.name = %(n)s AND fv.valid_from <= %(snap)s
+                    ORDER BY b.version, 3""",
                 {"p": project, "n": name, "snap": self.snapshot},
             )
             fam = cur.fetchall()
@@ -154,11 +172,13 @@ class Pager:
             builds = by_hash[ch]
             shown = ", ".join(builds[:6]) + (f", +{len(builds) - 6}" if len(builds) > 6 else "")
             lines.append(f"  c:{ch[:12]}  {shown}{mark}")
-        lines.append("callees: " + (", ".join(callees) if callees else "-"))
-        lines.append("consts: " + (", ".join(hex(c) for c in consts) if consts else "-"))
+        lines.append("callees: " + (", ".join(callees[:24]) if callees else "-")
+                     + (f" (+{len(callees) - 24})" if len(callees) > 24 else ""))
+        lines.append("consts: " + (", ".join(hex(c) for c in consts[:16]) if consts else "-"))
         return lines
 
     def diff(self, handle_a: str, handle_b: str, max_lines: int = 60) -> str:
+        """Unified diff between two variants: answers 'what changed' without paging in both."""
         self._tick()
         ha, hb = self._resolve(handle_a), self._resolve(handle_b)
         with self.conn.cursor() as cur:
@@ -174,6 +194,7 @@ class Pager:
         return self._emit("\n".join([f"# diff ({sum(l.startswith(('+', '-')) for l in d[2:])} changed lines)"] + body))
 
     def working_set(self, release: list[str] | None = None) -> str:
+        """What is paged in, what it costs, what can be evicted, and what went stale."""
         self._tick()
         for hd in release or []:
             if hd in self.pages:
@@ -195,6 +216,7 @@ class Pager:
         return self._emit("\n".join(lines))
 
     def evictable(self) -> list[str]:
+        """Programmatic form for the harness (no tool call, no tokens)."""
         return sorted(p.handle for p in self.pages.values()
                       if not p.pinned and (p.released or self.clock - p.last_touch >= self.idle_calls))
 
@@ -204,6 +226,8 @@ class Pager:
         latest = self.latest_snapshot()
         if latest <= (self.snapshot or 0):
             return set()
+        # Stale = a lineage (project, config, name) this page belongs to received a row after the
+        # pin whose code differs. Per-lineage, so a different *config* is never a false alarm.
         with self.conn.cursor() as cur:
             cur.execute(
                 """SELECT DISTINCT old.chunk_hash
@@ -217,6 +241,7 @@ class Pager:
         return {hd for hd, p in self.pages.items() if p.chash in changed}
 
     def changes_since(self, repin: bool = False) -> str:
+        """Summarize index changes after the pinned snapshot; optionally move the pin forward."""
         self._tick()
         latest = self.latest_snapshot()
         with self.conn.cursor() as cur:

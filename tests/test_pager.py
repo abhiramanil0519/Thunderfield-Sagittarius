@@ -35,6 +35,14 @@ def test_paging_levels_cost_increasing_tokens(conn):
     assert "more lines" in code and "more lines" not in full
 
 
+def test_output_is_deterministic_for_identical_state(conn):
+    emb = FakeEmbedder()
+    build(conn, emb, "1.0", "gcc-O0", CRC_V1)
+    a = Pager(conn, emb).search("crc32 xor shr", k=4)
+    b = Pager(conn, emb).search("crc32 xor shr", k=4)
+    assert a == b                      # byte-identical -> prompt-cache friendly
+
+
 def test_idle_pages_become_evictable_pinned_do_not(conn):
     emb = FakeEmbedder()
     build(conn, emb, "1.0", "gcc-O0", CRC_V1)
@@ -62,3 +70,15 @@ def test_pinned_session_detects_stale_pages_after_new_release(conn):
     assert "STALE" in ws and h in ws.split("stale")[-1]
     assert "repinned" in p.changes_since(repin=True)
     assert "STALE" not in p.working_set()
+
+
+def test_diff_is_smaller_than_expanding_both(conn):
+    emb = FakeEmbedder()
+    build(conn, emb, "1.0", "gcc-O0", CRC_V1)
+    build(conn, emb, "1.1", "gcc-O0", CRC_V2)
+    p = Pager(conn, emb)
+    ha = "c:" + hashlib.sha256(CRC_V1.encode()).hexdigest()[:12]
+    hb = "c:" + hashlib.sha256(CRC_V2.encode()).hexdigest()[:12]
+    d = p.diff(ha, hb)
+    assert "-xor eax,edi" in d and "+xor eax,esi" in d
+    assert len(d) < len(p.expand(ha, "full")) + len(p.expand(hb, "full"))
