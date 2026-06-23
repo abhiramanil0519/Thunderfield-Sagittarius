@@ -1,7 +1,7 @@
 import json
 from types import SimpleNamespace as NS
 
-from ctxmem.harness.nim import NimArm, run_task_nim
+from ctxmem.harness.nim import NimArm, _evict, run_task_nim
 
 
 def call(i, name, args):
@@ -31,7 +31,7 @@ def test_append_only_run_has_high_prefix_reuse():
     res = run_task_nim(StubNim(4), "m", {"id": "t", "prompt": "p"}, NimArm("paged", "paged"), BigPager())
     s = res.summary()
     assert s["stop"] == "submitted" and s["evictions"] == 0
-    assert s["prefix_reuse"] > 0.6
+    assert s["prefix_reuse"] > 0.6              # every request extends the previous one
 
 
 def test_eviction_keeps_handles_on_paged_and_breaks_prefix():
@@ -39,4 +39,15 @@ def test_eviction_keeps_handles_on_paged_and_breaks_prefix():
     res = run_task_nim(StubNim(6), "m", {"id": "t", "prompt": "p"}, arm, BigPager())
     s = res.summary()
     assert s["evictions"] > 0
-    assert any(t.prefix_reuse < 0.5 for t in res.turns[1:] if t.evicted)
+    assert any(t.prefix_reuse < 0.5 for t in res.turns[1:] if t.evicted)   # eviction edits history
+
+
+def test_evict_stub_contents():
+    msgs = [{"role": "tool", "content": "c:0123456789ab big " + "x" * 8000},
+            {"role": "tool", "content": "recent " + "y" * 8000}]
+    assert _evict(msgs, NimArm("p", "paged", evict_high=1000, evict_low=100, keep_last=1)) == 1
+    assert "c:0123456789ab" in msgs[0]["content"] and msgs[1]["content"].startswith("recent")
+    msgs = [{"role": "tool", "content": "c:0123456789ab big " + "x" * 8000},
+            {"role": "tool", "content": "recent"}]
+    _evict(msgs, NimArm("n", "naive", evict_high=1000, evict_low=100, keep_last=1))
+    assert "c:" not in msgs[0]["content"]       # naive arm: content is simply gone

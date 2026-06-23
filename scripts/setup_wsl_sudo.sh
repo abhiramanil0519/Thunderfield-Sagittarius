@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# One-time privileged setup for ctxmem inside WSL Ubuntu.
+# One-time privileged setup for ctxmem inside WSL Ubuntu. Run it yourself (it asks for your sudo password):
+#   wsl -d Ubuntu -- bash "/mnt/c/Users/6137283/OneDrive - Thomson Reuters Incorporated/Desktop/MCP/scripts/setup_wsl_sudo.sh"
 set -euo pipefail
 ME="$(whoami)"
 
