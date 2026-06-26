@@ -82,12 +82,13 @@ def cmd_run(a) -> None:
     emb = _embedder(False)
     tasks = load(a.tasks)[: a.n]
     spent = 0.0
-    with connect() as conn, open(a.out, "a") as out:
+    out = open(a.out, "a")
+    with connect() as conn:
         conn.autocommit = True
         for t in tasks:
             for arm_name in a.arms.split(","):
                 if spent >= a.max_usd:
-                    print(f"budget reached (${spent:.2f} >= ${a.max_usd:.2f}); stopping"); return
+                    print(f"budget reached (${spent:.2f} >= ${a.max_usd:.2f}); stopping"); out.close(); return
                 pager = Pager(conn, emb)
                 res = run_task(client, t, ARMS[arm_name], pager, effort=a.effort,
                                log=(lambda s: print(s, file=sys.stderr)) if a.verbose else None)
@@ -96,6 +97,8 @@ def cmd_run(a) -> None:
                 out.write(json.dumps(row) + "\n"); out.flush()
                 print(json.dumps({k: row[k] for k in ("task", "arm", "identified", "changed_f1", "turns",
                                                       "peak_context", "cache_read_ratio", "cost_usd")}), flush=True)
+    out.close()
+    print(f"total spent: ${spent:.2f}")
 
 
 PREFERRED_NIM = ["qwen/qwen3-coder-480b-a35b-instruct", "moonshotai/kimi-k2-instruct",

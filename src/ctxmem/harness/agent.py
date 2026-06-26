@@ -1,4 +1,20 @@
-"""Research harness: one agent loop, swappable memory policies, full usage accounting."""
+"""Research harness: one agent loop, swappable memory policies, full usage accounting.
+
+Why our own harness (not Claude Code): we need to control and *measure* exactly what the
+context-management literature argues about - prompt-cache hits, context growth, eviction -
+per request, with identical prompts across arms.
+
+Rules this harness follows (they are what keeps the prompt cache and Opus 5.5's thinking
+blocks valid):
+  * append-only history: never edit, reorder, or delete earlier turns client-side;
+  * frozen `system` and `tools` for the whole session;
+  * eviction only via server-side tool-result clearing (context editing), which the
+    history-editing check does not count as an edit;
+  * deterministic tool output (the pager guarantees byte-identical text for identical state).
+
+Arms (see ARMS): the tool surface (naive full-code RAG vs handle paging) crossed with the
+eviction policy (none vs server-side clearing with watermarks).
+"""
 from __future__ import annotations
 
 import json
@@ -8,8 +24,9 @@ from typing import Any
 
 import anthropic
 
-MODEL = "claude-sonnet-4-5"
-PRICE = {"input": 3.00, "output": 15.00, "cache_read": 0.30, "cache_write_5m": 3.75}
+MODEL = "claude-opus-5-5"
+# $ per million tokens, Claude Opus 5.5 (from the claude-api skill pricing table)
+PRICE = {"input": 4.00, "output": 20.00, "cache_read": 0.20, "cache_write_5m": 5.00}
 
 SYSTEM = (
     "You are a binary-analysis assistant with tools over a large, versioned index of compiled "
@@ -86,11 +103,11 @@ class Turn:
     cache_read: int
     cache_write: int
     output_tokens: int
-    context_tokens: int
+    context_tokens: int             # total prompt size seen by the model this request
     tool_calls: list[str]
     tool_result_chars: int
     seconds: float
-    cleared: Any = None
+    cleared: Any = None             # context-management report, if any
 
 
 @dataclass
@@ -172,6 +189,9 @@ def run_task(client: anthropic.Anthropic, task: dict, arm: Arm, pager, *, max_tu
         turn = Turn(i, u.input_tokens, cr, cw, u.output_tokens, u.input_tokens + cr + cw, [], 0,
                     round(time.perf_counter() - t0, 2), getattr(resp, "context_management", None))
         res.turns.append(turn)
+        if resp.stop_reason == "refusal":
+            res.stop = "refusal"
+            break
         messages.append({"role": "assistant", "content": resp.content})     # append verbatim (thinking intact)
         if resp.stop_reason != "tool_use":
             res.stop = resp.stop_reason
