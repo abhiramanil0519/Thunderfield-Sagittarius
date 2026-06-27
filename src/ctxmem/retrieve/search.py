@@ -1,4 +1,17 @@
-"""Retrieval with version-aware dedup (problem P5) at a pinned snapshot (problem P4)."""
+"""Retrieval with version-aware dedup (problem P5) at a pinned snapshot (problem P4).
+
+Two result shapes are produced from the same candidate pool so they can be compared fairly:
+
+* naive  - classic RAG: top-k *function rows*, each carrying its full code. Many rows
+           are the same function in another version/build, so top-k fills with copies.
+* dedup  - ctxmem: candidates are grouped first by content hash (exact duplicates), then by
+           lineage family (project + function name) across versions/configs. One
+           representative per family + a compact "also in" summary.
+
+Handles are content addresses ("c:<hash12>"): stable across sessions, snapshots and
+processes, which keeps tool output byte-identical for identical state (prompt-cache
+friendly, problem P2).
+"""
 from __future__ import annotations
 
 import os
@@ -46,11 +59,15 @@ def _vkey(v: str) -> tuple:
 def candidates(conn: psycopg.Connection, qvec, *, snap: int | None, pool: int = 200,
                include_history: bool = False, exclude_build: str | None = None,
                with_text: bool = False) -> list[Row]:
-    """ANN over content-addressed chunks, then expand to function rows visible at `snap`."""
+    """ANN over content-addressed chunks, then expand to function rows visible at `snap`.
+
+    include_history=True searches every version ever ingested (historical analysis);
+    otherwise only rows current at the pinned snapshot are returned.
+    """
     if include_history:
         vis = "TRUE"
     elif snap is None:
-        vis = "fv.valid_to IS NULL"
+        vis = "fv.valid_to IS NULL"          # unpinned: whatever is current right now
     else:
         vis = visible("fv", "%(snap)s")
     with conn.cursor() as cur:
@@ -83,7 +100,7 @@ def naive_topk(rows: list[Row], k: int) -> list[Row]:
 def dedup_topk(rows: list[Row], k: int) -> list[Family]:
     fams: dict[tuple[str, str], Family] = {}
     variants: dict[tuple[str, str], set[str]] = {}
-    for r in rows:
+    for r in rows:                       # rows arrive best-first
         key = (r.project, r.name)
         f = fams.get(key)
         if f is None:
