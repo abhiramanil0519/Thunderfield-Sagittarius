@@ -1,7 +1,4 @@
-# ctxmem: a memory hierarchy for agent context
-
-> An agent's context window is like GPU memory: scarce, expensive, and shared by everything the agent reads.
-> **ctxmem** manages it the way an inference engine manages its KV cache.
+# Thunderfield - Sagittarius (ctxmem)
 
 ---
 
