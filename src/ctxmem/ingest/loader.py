@@ -1,4 +1,13 @@
-"""Incremental, snapshot-versioned ingest (problem P4: stale index on changing data)."""
+"""Incremental, snapshot-versioned ingest (problem P4: stale index on changing data).
+
+Builds are replayed in release order, as a live feed would deliver them. Each build
+becomes one snapshot. Only chunks never seen before are embedded; everything else
+is a pointer to an existing content-addressed chunk.
+
+Within a lineage (project, config, function name), a new version's row closes the
+previous row (`valid_to = new snapshot`), so "the current state of the index" and
+"the index as of snapshot S" are both a cheap predicate (see db.visible).
+"""
 from __future__ import annotations
 
 import json
@@ -18,13 +27,14 @@ def _vkey(v: str) -> tuple:
 
 
 def read_builds(jsonl: Path) -> list[tuple[str, list[dict]]]:
-    """Group records by build, ordered by (project, release, compiler, opt)."""
+    """Group records by build, ordered by (release, project, config) to simulate a feed."""
     by_build: dict[str, list[dict]] = defaultdict(list)
     for line in jsonl.open():
         r = json.loads(line)
         by_build[r["build_id"]].append(r)
     def order(item):
-        r0 = item[1][0]
+        recs = item[1]
+        r0 = recs[0]
         return (r0["project"], _vkey(r0["version"]), r0["compiler"], r0["opt"])
     return sorted(by_build.items(), key=order)
 
@@ -57,11 +67,13 @@ def ingest_build(conn: psycopg.Connection, embedder: Embedder, build_id: str, re
         )
         build_ref = cur.fetchone()[0]
 
+        # 1. content-addressed chunk insert; learn which hashes are new
         uniq = {r["chunk_hash"]: r for r in recs}
         cur.execute("SELECT hash FROM chunks WHERE hash = ANY(%s)", (list(uniq),))
         known = {h for (h,) in cur.fetchall()}
         new = [uniq[h] for h in uniq if h not in known]
 
+        # 2. embed ONLY the new chunks
         te = time.perf_counter()
         vecs = embedder.embed([r["text"] for r in new]) if new else []
         embed_s = time.perf_counter() - te
@@ -72,6 +84,7 @@ def ingest_build(conn: psycopg.Connection, embedder: Embedder, build_id: str, re
                 [(r["chunk_hash"], r["text"], r["n_insns"], v, embedder.name, snap) for r, v in zip(new, vecs)],
             )
 
+        # 3. lineages + versioned rows; close the previous version of each lineage
         names = sorted({r["name"] for r in recs})
         cur.executemany(
             "INSERT INTO lineages (project, config, name) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
@@ -82,6 +95,8 @@ def ingest_build(conn: psycopg.Connection, embedder: Embedder, build_id: str, re
             (r0["project"], config, names),
         )
         lin = dict(cur.fetchall())
+        # A new release supersedes the whole previous release of this project/config: changed and
+        # unchanged functions get a fresh row, and functions removed upstream stop being "current".
         cur.execute(
             """UPDATE function_versions fv SET valid_to = %s
                FROM lineages l
