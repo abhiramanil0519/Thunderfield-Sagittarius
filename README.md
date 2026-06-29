@@ -1,7 +1,5 @@
 # Thunderfield - Sagittarius (ctxmem)
 
----
-
 ## 1. What is this project about?
 
 Most agents today treat context as if it were free. A typical RAG pipeline or MCP server:
